@@ -15,13 +15,17 @@ OUTPUT_FILE = "movies.json"
 COMPAT_FILE = "output_movies.json"
 SUMMARY_FILE = "movies_summary.json"
 CACHE_FILE = "movies_cache.json"  # full data (id, details...) used only for incremental caching
+ID_MAP_FILE = "movie_ids.json"  # permanent map: source site id -> app id (used for deep links)
+# App ids are sequential numbers starting at 200001. They never start with "1"
+# because ids starting with 1 are reserved for the custom list.
+APP_ID_START = 200001
 # Manual override (workflow_dispatch "full_refresh" checkbox)
 FORCE_FULL_REFRESH = os.environ.get("FULL_REFRESH", "").strip().lower() in ("1", "true", "yes")
 # Re-capture ALL links when this many days have passed since the last full refresh
 FULL_REFRESH_DAYS = int(os.environ.get("FULL_REFRESH_DAYS") or 15)
 FULL_REFRESH = False  # decided at runtime in decide_full_refresh()
 TS_FMT = "%Y-%m-%d %H:%M:%S UTC"
-OUTPUT_FIELDS = ["title", "details", "img", "link", "date"]
+OUTPUT_FIELDS = ["id", "title", "details", "img", "link", "date"]
 EMPTY_FIELDS = {"details"}  # kept in output but always empty
 
 HEADERS = {
@@ -180,6 +184,43 @@ def decide_full_refresh(now):
     print(f"Last full refresh: {last_str} ({days:.1f} days ago, threshold {FULL_REFRESH_DAYS} days)")
     return days >= FULL_REFRESH_DAYS, last_str
 
+def load_id_map():
+    """Returns (map source_id -> app_id, next_id). The map is never shrunk, so a
+    movie keeps its app id forever, even if it disappears and comes back later."""
+    ids = {}
+    next_id = APP_ID_START
+    if os.path.exists(ID_MAP_FILE):
+        try:
+            with open(ID_MAP_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f) or {}
+            ids = {str(k): str(v) for k, v in (data.get("ids") or {}).items()}
+            next_id = int(data.get("next_id") or APP_ID_START)
+        except Exception as e:
+            print(f"Could not read {ID_MAP_FILE}: {e}")
+            raise
+    if ids:
+        next_id = max(next_id, max(int(v) for v in ids.values()) + 1)
+    return ids, next_id
+
+def assign_app_ids(movies):
+    """Gives every movie a permanent sequential app id. New movies get the next
+    numbers, oldest upload first, so the newest movie always has the highest id."""
+    ids, next_id = load_id_map()
+    new_movies = [m for m in movies if m["id"] not in ids]
+    new_movies.sort(key=lambda m: (parse_upload_date(m.get("date")) or datetime.min, int(m["id"]) if str(m["id"]).isdigit() else 0))
+    for m in new_movies:
+        nid = str(next_id)
+        if nid.startswith("1"):
+            raise RuntimeError(f"App id {nid} starts with 1 (reserved for the custom list)")
+        ids[m["id"]] = nid
+        next_id += 1
+    for m in movies:
+        m["app_id"] = ids[m["id"]]
+    with open(ID_MAP_FILE, "w", encoding="utf-8") as f:
+        json.dump({"next_id": next_id, "ids": ids}, f, ensure_ascii=False, indent=0, sort_keys=True)
+    print(f"App ids: {len(new_movies)} new, {len(ids)} total, next id {next_id}. Saved {ID_MAP_FILE}")
+    return len(new_movies)
+
 def main():
     global FULL_REFRESH
     start_time = time.time()
@@ -304,6 +345,9 @@ def main():
     
     print(f"Finished in {duration:.1f}s. Total: {total_count}, Links: {with_links}, Dates: {with_dates}")
     
+    # 8b. Permanent app ids for deep links
+    new_id_count = assign_app_ids(ordered_movies)
+
     # 9. Save JSON outputs
     # Full data cache (keeps id/details so next run only fetches new movies)
     with open(CACHE_FILE, "w", encoding="utf-8") as f:
@@ -314,7 +358,7 @@ def main():
     ordered_movies.sort(key=lambda m: parse_upload_date(m.get("date")) or datetime.min, reverse=True)
 
     # Final output: only the fields the app needs
-    final_movies = [{k: ("" if k in EMPTY_FIELDS else m.get(k, "")) for k in OUTPUT_FIELDS} for m in ordered_movies]
+    final_movies = [{k: (m["app_id"] if k == "id" else "" if k in EMPTY_FIELDS else m.get(k, "")) for k in OUTPUT_FIELDS} for m in ordered_movies]
 
     # Form 1: movies.json
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
@@ -335,6 +379,7 @@ def main():
         "total_movies": total_count,
         "with_video_links": with_links,
         "with_dates": with_dates,
+        "new_ids_this_run": new_id_count,
         "homepage_first_count": len(hp_movies),
         "last_updated_utc": datetime.now(timezone.utc).strftime(TS_FMT),
         "duration_seconds": round(duration, 2),
